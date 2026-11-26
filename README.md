@@ -84,7 +84,7 @@ Then open the studio:
 python studio.py
 ```
 
-That opens the Mailbox window at `http://127.0.0.1:8790`. A second copy exits if that port is already taken.
+That opens the Mailbox window at `http://127.0.0.1:18790` by default (`STUDIO_PORT` in `.env`). A second copy exits if that port is already taken.
 
 ## Usage
 

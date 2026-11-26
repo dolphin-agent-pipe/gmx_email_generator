@@ -97,17 +97,29 @@ def latest_env(key: str) -> str:
 
 
 def manual_pause_stage() -> str:
-    """off, scroll, or password."""
+    """off, scroll, email, domain, password, or confirm."""
     hook = getattr(_HOOKS, "manual_pause_stage", None)
     if hook is not None:
         value = str(hook() or "").strip().lower()
-        if value in {"scroll", "password"}:
+        if value == "username":
+            value = "email"
+        if value in {"email-type", "type"}:
+            value = "domain"
+        if value in {"confirm-password", "confirm"}:
+            value = "confirm"
+        if value in {"scroll", "email", "domain", "password", "confirm"}:
             return value
     raw = latest_env("PROTON_STOP_AFTER").lower()
     if raw in {"scroll", "scroll-down", "down"}:
         return "scroll"
-    if raw in {"password", "confirm", "confirm-password"}:
+    if raw in {"email", "username", "user"}:
+        return "email"
+    if raw in {"domain", "email-type", "type"}:
+        return "domain"
+    if raw in {"password"}:
         return "password"
+    if raw in {"confirm", "confirm-password"}:
+        return "confirm"
     legacy = latest_env("PROTON_STOP_AFTER_PASSWORD").lower()
     if legacy in {"1", "true", "yes", "on"}:
         return "password"
@@ -1448,6 +1460,7 @@ def main_field_point(cdp: Cdp, selector: str) -> dict | None:
         f" const el = document.querySelector({json.dumps(selector)});"
         " if (!el) return null;"
         " if (el.closest('[aria-hidden=\"true\"], .visibility-hidden')) return null;"
+        " if (getComputedStyle(el).visibility === 'hidden' || getComputedStyle(el).display === 'none') return null;"
         " let r = el.getBoundingClientRect();"
         " const onScreen = r.width > 2 && r.height > 2 && r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth;"
         " if (!onScreen) {"
@@ -1610,7 +1623,11 @@ def email_challenge_point(cdp: Cdp) -> dict | None:
         " if (!el) return null;"
         " const r = el.getBoundingClientRect();"
         " if (r.width < 2 || r.height < 2) return null;"
-        " return {x: r.left + Math.min(28, r.width / 2), y: r.top + r.height / 2, value: el.value || '', focused: document.activeElement === el};"
+        " let x = r.left + Math.min(18, r.width * 0.12);"
+        " const y = r.top + r.height / 2;"
+        " const hit = document.elementFromPoint(x, y);"
+        " if (hit && hit.closest && hit.closest('#select-domain')) x = r.left + 6;"
+        " return {x, y, value: el.value || '', focused: document.activeElement === el};"
         "})()",
     )
     if not isinstance(origin, dict) or not isinstance(local, dict):
@@ -1625,12 +1642,9 @@ def email_challenge_point(cdp: Cdp) -> dict | None:
 
 
 def field_target(cdp: Cdp, selector: str) -> dict | None:
-    point = main_field_point(cdp, selector)
-    if point:
-        return point
     if selector == "#username":
         return email_challenge_point(cdp)
-    return None
+    return main_field_point(cdp, selector)
 
 
 _FRAME_SESSIONS: dict[str, str] = {}
@@ -1748,37 +1762,146 @@ def focus_field(cdp: Cdp, selector: str) -> dict:
     raise SystemExit(f"Could not focus {selector}")
 
 
-def fill_input(cdp: Cdp, selector: str, text: str, *, field: str = "text") -> None:
-    """Click the visible field and type one character at a time with key events only."""
+def email_frame_focus_id(cdp: Cdp) -> str:
+    frame_id, _origin = _email_frame(cdp)
+    if not frame_id:
+        return ""
+    return str(eval_in_frame(cdp, frame_id, "document.activeElement && document.activeElement.id || ''") or "")
+
+
+def focus_username_input(cdp: Cdp) -> bool:
+    """Click the text part of the address. The mail-type button is the right side of the same row."""
+    point = email_challenge_point(cdp)
+    if not point:
+        return False
+    human_page_click(cdp, float(point["x"]), float(point["y"]))
+    time.sleep(random.uniform(0.2, 0.45))
+    if email_frame_focus_id(cdp) == "select-domain":
+        frame_id, origin = _email_frame(cdp)
+        local = eval_in_frame(
+            cdp,
+            frame_id,
+            "(() => {"
+            " const el = document.querySelector('#username');"
+            " if (!el) return null;"
+            " const r = el.getBoundingClientRect();"
+            " return {x: r.left + 8, y: r.top + r.height / 2};"
+            "})()",
+        ) if frame_id else None
+        if isinstance(origin, dict) and isinstance(local, dict):
+            human_page_click(cdp, float(origin["left"]) + float(local["x"]), float(origin["top"]) + float(local["y"]))
+            time.sleep(random.uniform(0.18, 0.35))
+    return email_frame_focus_id(cdp) == "username"
+
+
+def keep_username_focused(cdp: Cdp) -> None:
+    """The domain button sits in the same row. Leave it alone until the address is finished."""
+    if email_frame_focus_id(cdp) == "username":
+        return
+    focus_username_input(cdp)
+
+
+def press_type_key(cdp: Cdp, key: str, code: str, vk: int, modifiers: int = 0, text: str = "", session_id: str | None = None) -> None:
+    """One key press with the same pauses as typing. A second keyDown jumps to the mail type."""
+    base = {
+        "key": key,
+        "code": code,
+        "windowsVirtualKeyCode": vk,
+        "nativeVirtualKeyCode": vk,
+        "modifiers": modifiers,
+    }
+    time.sleep(random.uniform(0.02, 0.06))
+    down = dict(base)
+    if text:
+        down["text"] = text
+        down["unmodifiedText"] = text
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", **down}, session_id=session_id)
+    if text:
+        time.sleep(random.uniform(0.012, 0.04))
+        cdp.call(
+            "Input.dispatchKeyEvent",
+            {
+                "type": "char",
+                "key": key,
+                "code": code,
+                "text": text,
+                "unmodifiedText": text,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+                "modifiers": modifiers,
+            },
+            session_id=session_id,
+        )
+    time.sleep(random.uniform(0.03, 0.09))
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", **base}, session_id=session_id)
+
+
+def fill_input(cdp: Cdp, selector: str, text: str, *, field: str = "text", focus: bool = True) -> None:
+    """Type one character at a time. Click the field first unless focus is already there."""
     deadline = time.time() + 20
     while time.time() < deadline and not field_target(cdp, selector) and not (selector == "#username" and frame_session(cdp, "name=email")):
         time.sleep(0.3)
-    target = focus_field(cdp, selector)
-    frame_id = str(target.get("frame_id") or "")
-    session_id = str(target.get("session_id") or "") or None
-    existing, _focused = field_state(cdp, selector, frame_id, session_id or "")
+    if selector == "#username" and focus:
+        focus_username_input(cdp)
+        frame_id, _origin = _email_frame(cdp)
+        session_id = None
+        existing, _focused = field_state(cdp, selector, frame_id, "")
+    elif not focus:
+        session_id = frame_session(cdp, "name=email") if selector == "#username" else None
+        frame_id = ""
+        existing, focused = field_state(cdp, selector, frame_id, session_id or "")
+        if not focused:
+            raise SystemExit(f"{selector} is not focused")
+    else:
+        target = focus_field(cdp, selector)
+        frame_id = str(target.get("frame_id") or "")
+        session_id = str(target.get("session_id") or "") or None
+        existing, _focused = field_state(cdp, selector, frame_id, session_id or "")
     if existing == text:
         clear_selection(cdp)
         return
     time.sleep(random.uniform(0.15, 0.38))
-    press_key(cdp, "End", "End", 35, session_id=session_id)
-    time.sleep(random.uniform(0.06, 0.15))
-    for _ in range(len(existing) + 2):
-        press_key(cdp, "Backspace", "Backspace", 8, session_id=session_id)
-        time.sleep(random.uniform(0.05, 0.14))
-        current, _focused = field_state(cdp, selector, frame_id, session_id or "")
-        if not current:
-            break
+    if selector != "#username":
+        press_key(cdp, "End", "End", 35, session_id=session_id)
+        time.sleep(random.uniform(0.06, 0.15))
+        for _ in range(len(existing) + 2):
+            press_key(cdp, "Backspace", "Backspace", 8, session_id=session_id)
+            time.sleep(random.uniform(0.05, 0.14))
+            current, _focused = field_state(cdp, selector, frame_id, session_id or "")
+            if not current:
+                break
+    elif existing:
+        keep_username_focused(cdp)
+        for _ in range(len(existing) + 2):
+            press_type_key(cdp, "Backspace", "Backspace", 8, session_id=session_id)
+            time.sleep(random.uniform(0.05, 0.12))
+            current, _focused = field_state(cdp, selector, frame_id, session_id or "")
+            if not current:
+                break
+            if email_frame_focus_id(cdp) != "username":
+                keep_username_focused(cdp)
     time.sleep(random.uniform(0.12, 0.28))
     for index, char in enumerate(text):
+        if selector == "#username":
+            keep_username_focused(cdp)
         spec = key_spec(char)
-        if spec is None:
+        if selector == "#username":
+            if spec is None:
+                press_type_key(cdp, char, "Unidentified", 0, text=char, session_id=session_id)
+            else:
+                key, code, vk, modifiers = spec
+                press_type_key(cdp, key, code, vk, modifiers, char, session_id)
+        elif spec is None:
             press_key(cdp, char, "Unidentified", 0, 0, char, session_id)
         else:
             key, code, vk, modifiers = spec
             press_key(cdp, key, code, vk, modifiers, char, session_id)
         pulse_input(cdp, selector, char, session_id)
         typing_pause(char, field=field, index=index)
+        if selector == "#username" and email_frame_focus_id(cdp) not in {"", "username"}:
+            keep_username_focused(cdp)
+    if selector == "#username":
+        keep_username_focused(cdp)
     clear_selection(cdp)
     typed, _focused = field_state(cdp, selector, frame_id, session_id or "")
     if typed != text:
@@ -1869,30 +1992,177 @@ def select_domain(cdp: Cdp, domain: str) -> None:
             note(f"Selected @{domain}")
             return
         if not state.get("expanded"):
+            time.sleep(random.uniform(0.25, 0.55))
             mouse_click_in(cdp, float(origin["left"]) + float(state["x"]), float(origin["top"]) + float(state["y"]))
             clear_selection(cdp)
-            time.sleep(0.45)
+            time.sleep(random.uniform(0.35, 0.7))
             continue
         choice = evaluate(cdp, _domain_choice(domain))
         if isinstance(choice, dict):
+            time.sleep(random.uniform(0.2, 0.45))
             mouse_click_in(cdp, float(choice["x"]), float(choice["y"]))
             clear_selection(cdp)
-            time.sleep(0.45)
+            time.sleep(random.uniform(0.3, 0.6))
             continue
         time.sleep(0.4)
     raise SystemExit(f"Could not select @{domain}")
 
 
+_ACTIVE_JS = (
+    "(() => {"
+    " const el = document.activeElement;"
+    " if (!el || el === document.body || el === document.documentElement) return null;"
+    " const label = ((el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '')).replace(/\\s+/g, ' ').trim();"
+    " const domain = el.id === 'select-domain' || !!(el.closest && el.closest('#select-domain'));"
+    " return {id: el.id || '', label, tag: (el.tagName || '').toLowerCase(), domain};"
+    "})()"
+)
+
+
+def _active_fields(cdp: Cdp) -> list[dict]:
+    found: list[dict] = []
+    frame_id, _origin = _email_frame(cdp)
+    if frame_id:
+        snap = eval_in_frame(cdp, frame_id, _ACTIVE_JS)
+        if isinstance(snap, dict):
+            found.append(snap)
+    snap = evaluate(cdp, _ACTIVE_JS)
+    if isinstance(snap, dict):
+        found.append(snap)
+    return found
+
+
+def _is_domain(snap: dict) -> bool:
+    if snap.get("domain") or str(snap.get("id") or "") == "select-domain":
+        return True
+    label = str(snap.get("label") or "").strip().lower().lstrip("@")
+    return label in {"proton.me", "protonmail.com", "proton.com", "pm.me"}
+
+
+def _is_current_email(snap: dict) -> bool:
+    label = str(snap.get("label") or "").lower()
+    return "stattdessen" in label or "current email" in label
+
+
+def _is_password(snap: dict) -> bool:
+    return str(snap.get("id") or "") == "password"
+
+
+def _is_confirm(snap: dict) -> bool:
+    return str(snap.get("id") or "") == "password-confirm"
+
+
+def press_named_key(cdp: Cdp, key: str, code: str, vk: int) -> None:
+    base = {
+        "key": key,
+        "code": code,
+        "windowsVirtualKeyCode": vk,
+        "nativeVirtualKeyCode": vk,
+        "modifiers": 0,
+    }
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", **base})
+    time.sleep(random.uniform(0.03, 0.08))
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", **base})
+    time.sleep(random.uniform(0.2, 0.4))
+
+
+def refocus_domain_button(cdp: Cdp) -> None:
+    """The domain menu leaves focus at the top of the page. Click the button, close the menu, then Tab."""
+    deadline = time.time() + 8
+    frame_id, origin = "", None
+    while time.time() < deadline:
+        reveal_username(cdp)
+        frame_id, origin = _email_frame(cdp)
+        if frame_id and origin:
+            break
+        time.sleep(0.3)
+    if not frame_id or not origin:
+        return
+    state = eval_in_frame(
+        cdp,
+        frame_id,
+        "(() => {"
+        " const button = document.querySelector('#select-domain');"
+        " if (!button) return null;"
+        " const r = button.getBoundingClientRect();"
+        " return {x: r.left + 12, y: r.top + r.height / 2, expanded: button.getAttribute('aria-expanded') === 'true'};"
+        "})()",
+    )
+    if not isinstance(state, dict):
+        return
+    mouse_click_in(cdp, float(origin["left"]) + float(state["x"]), float(origin["top"]) + float(state["y"]))
+    time.sleep(random.uniform(0.25, 0.45))
+    expanded = eval_in_frame(
+        cdp,
+        frame_id,
+        "(() => { const button = document.querySelector('#select-domain'); return !!(button && button.getAttribute('aria-expanded') === 'true'); })()",
+    )
+    if expanded:
+        press_named_key(cdp, "Escape", "Escape", 27)
+
+
+def press_tab(cdp: Cdp, session_id: str | None = None) -> None:
+    """One Tab. rawKeyDown plus keyDown moves focus twice and skips a control."""
+    base = {
+        "key": "Tab",
+        "code": "Tab",
+        "windowsVirtualKeyCode": 9,
+        "nativeVirtualKeyCode": 9,
+        "modifiers": 0,
+    }
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", **base}, session_id=session_id)
+    time.sleep(random.uniform(0.03, 0.08))
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", **base}, session_id=session_id)
+    time.sleep(random.uniform(0.28, 0.55))
+
+
+def _focus_text(snaps: list[dict]) -> str:
+    if not snaps:
+        return "nothing focused"
+    return " | ".join(
+        f"{snap.get('tag') or '?'}#{snap.get('id') or '-'} {snap.get('label') or ''}".strip()
+        for snap in snaps
+    )
+
+
+def tab_to(cdp: Cdp, predicate, *, session_id: str | None = None, tries: int = 1) -> dict | None:
+    """Press Tab until the focused control matches. Does not click or call focus()."""
+    before = _active_fields(cdp)
+    press_tab(cdp, None)
+    for snap in _active_fields(cdp):
+        if predicate(snap):
+            return snap
+    after = _active_fields(cdp)
+    # Tab on the page target does not move focus inside the email frame. Send it there once.
+    if tries > 1 and after == before:
+        press_tab(cdp, session_id or frame_session(cdp, "name=email") or None)
+        for snap in _active_fields(cdp):
+            if predicate(snap):
+                return snap
+    return None
+
+
 def enter_username(cdp: Cdp, username: str, domain: str = "proton.me") -> None:
     wait_for_username(cdp)
-    select_domain(cdp, domain)
-    time.sleep(random.uniform(0.55, 1.15))
     fill_input(cdp, "#username", username, field="username")
-    time.sleep(random.uniform(0.2, 0.45))
+    time.sleep(random.uniform(0.45, 0.9))
     session_id = frame_session(cdp, "name=email") or None
-    press_key(cdp, "Tab", "Tab", 9, session_id=session_id)
-    clear_selection(cdp)
-    time.sleep(random.uniform(0.45, 0.95))
+    note("Choosing the email type")
+    select_domain(cdp, domain)
+    if manual_pause_stage() == "domain":
+        note("Stopped after choosing the email type. Dolphin browser stays open — continue signup manually.")
+        raise ManualTestPause()
+    time.sleep(random.uniform(0.25, 0.45))
+    landed = next((snap for snap in _active_fields(cdp) if _is_current_email(snap)), None)
+    if landed is None and not any(_is_domain(snap) for snap in _active_fields(cdp)):
+        refocus_domain_button(cdp)
+    if landed is None:
+        landed = tab_to(cdp, _is_current_email, session_id=session_id)
+    if landed is None:
+        note(f"Tab did not reach “Verwende stattdessen deine aktuelle E-Mail-Adresse” ({_focus_text(_active_fields(cdp))})")
+        raise ManualTestPause()
+    note(f"Tab to {landed.get('label') or 'Verwende stattdessen deine aktuelle E-Mail-Adresse'}")
+    time.sleep(random.uniform(0.35, 0.7))
     deadline = time.time() + 8
     while time.time() < deadline:
         stop_if_username_taken(cdp)
@@ -1907,21 +2177,34 @@ def enter_password(cdp: Cdp, password: str) -> None:
         time.sleep(0.4)
     if not evaluate(cdp, "!!document.querySelector('#password')"):
         raise SystemExit("Could not find the password field")
+    session_id = frame_session(cdp, "name=email") or None
+    if not tab_to(cdp, _is_password, session_id=session_id):
+        raise SystemExit("Tab did not reach the password field")
+    note("Tab to password")
     time.sleep(random.uniform(0.35, 0.75))
-    fill_input(cdp, "#password", password, field="password")
+    fill_input(cdp, "#password", password, field="password", focus=False)
     time.sleep(random.uniform(0.55, 1.1))
-    confirm_deadline = time.time() + 5
-    while time.time() < confirm_deadline and not evaluate(cdp, "!!document.querySelector('#password-confirm')"):
-        time.sleep(0.3)
-    if evaluate(cdp, "!!document.querySelector('#password-confirm')"):
-        time.sleep(random.uniform(0.25, 0.55))
-        fill_input(cdp, "#password-confirm", password, field="password")
-    else:
-        note("No confirm-password field on this form")
     clear_selection(cdp)
     if stop_after_password_enabled():
-        note("Stopped after confirm password. Dolphin browser stays open — continue signup manually.")
+        note("Stopped after entering the password. Dolphin browser stays open — continue signup manually.")
         raise ManualTestPause()
+    if not evaluate(cdp, "!!document.querySelector('#password-confirm')"):
+        note("No confirm-password field on this form")
+        dismiss_mail_plus(cdp)
+        open_captcha(cdp)
+        return
+    if not tab_to(cdp, _is_confirm):
+        raise SystemExit("Tab did not reach the confirm password field")
+    note("Tab to confirm password")
+    time.sleep(random.uniform(0.25, 0.55))
+    fill_input(cdp, "#password-confirm", password, field="password", focus=False)
+    clear_selection(cdp)
+    time.sleep(random.uniform(0.25, 0.5))
+    if manual_pause_stage() == "confirm":
+        note("Stopped after entering the confirm password. Dolphin browser stays open — continue signup manually.")
+        raise ManualTestPause()
+    press_enter(cdp)
+    note("Pressed Enter")
     dismiss_mail_plus(cdp)
     open_captcha(cdp)
 
@@ -2114,6 +2397,9 @@ def fill_proton(cdp: Cdp, username: str, password: str, display_name: str, domai
         note("Stopped after scroll down. Dolphin browser stays open — continue signup manually.")
         raise ManualTestPause()
     enter_username(cdp, username, domain)
+    if manual_pause_stage() == "email":
+        note("Stopped after email address. Dolphin browser stays open — continue signup manually.")
+        raise ManualTestPause()
     enter_password(cdp, password)
     solve_captcha(cdp)
     email = f"{username}@{domain}"
@@ -2364,11 +2650,18 @@ def generate_mailbox(
     previous_pause = getattr(_HOOKS, "manual_pause_stage", None)
 
     def _hook_stage() -> str:
-        if stop_after:
-            return stop_after
-        if stop_after_password:
-            return "password"
-        return manual_pause_stage()
+        if stop_after is not None:
+            value = str(stop_after or "").strip().lower()
+            if value == "username":
+                value = "email"
+            if value in {"email-type", "type"}:
+                value = "domain"
+            if value == "confirm-password":
+                value = "confirm"
+            return value if value in {"scroll", "email", "domain", "password", "confirm"} else "off"
+        if stop_after_password is not None:
+            return "password" if stop_after_password else "off"
+        return "off"
 
     if stop_after is not None or stop_after_password is not None:
         _HOOKS.manual_pause_stage = _hook_stage
@@ -2466,19 +2759,17 @@ def main() -> None:
     parser.add_argument("--skip-check", action="store_true", help="Do not ask Dolphin to test the proxy first")
     parser.add_argument(
         "--stop-after",
-        choices=("scroll", "password"),
-        help="Stop early for manual testing and leave the Dolphin browser open",
+        choices=("scroll", "email", "domain", "password", "confirm"),
+        help="Stop early for manual testing and leave the Dolphin browser open (password = after the password, confirm = after the confirm password)",
     )
     parser.add_argument(
         "--stop-after-password",
         action="store_true",
-        help="Same as --stop-after password",
+        help="Stop after the password field, before confirm password (same as --stop-after password)",
     )
     args = parser.parse_args()
-    if args.stop_after_password:
-        os.environ["PROTON_STOP_AFTER"] = "password"
-    elif args.stop_after:
-        os.environ["PROTON_STOP_AFTER"] = args.stop_after
+    stop_after = "password" if args.stop_after_password else args.stop_after
+    stop_after_password = True if args.stop_after_password else None
     if not args.profile:
         if sys.stdin.isatty():
             args.profile = input("Dolphin profile name: ")
@@ -2498,6 +2789,8 @@ def main() -> None:
         headless=args.headless,
         skip_check=args.skip_check,
         url=args.url,
+        stop_after=stop_after,
+        stop_after_password=stop_after_password,
     )
 
 

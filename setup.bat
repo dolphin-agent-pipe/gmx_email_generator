@@ -60,7 +60,7 @@ if exist ".env" (
     echo ANOSIM_ORDER_COUNT=3
     echo ANOSIM_COUNTRY=Germany
     echo.
-    echo STUDIO_PORT=8790
+    echo STUDIO_PORT=18790
   )
   echo Wrote .env. Fill in the three service logins before ordering numbers.
 )

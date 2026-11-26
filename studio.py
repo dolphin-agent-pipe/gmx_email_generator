@@ -69,7 +69,7 @@ def load_env(path: Path) -> None:
 
 load_env(ENV_FILE)
 HOST = os.environ.get("STUDIO_HOST", "127.0.0.1").strip() or "127.0.0.1"
-PORT = int(os.environ.get("STUDIO_PORT", "8790") or "8790")
+PORT = int(os.environ.get("STUDIO_PORT", "18790") or "18790")
 GMX_URL = os.environ.get("TARGET_URL1", "https://www.gmx.net/").strip()
 WEBDE_URL = os.environ.get("WEBDE_URL", "https://www.web.de/").strip()
 PROVIDERS = {
@@ -674,11 +674,16 @@ def run_proton_row(row: dict) -> None:
             from proton_gen import manual_pause_stage
 
             pause = manual_pause_stage()
-            detail = (
-                "Paused after scroll down — continue in Dolphin"
-                if pause == "scroll"
-                else "Paused after confirm password — continue in Dolphin"
-            )
+            if pause == "scroll":
+                detail = "Paused after scroll down — continue in Dolphin"
+            elif pause == "email":
+                detail = "Paused after email address — continue in Dolphin"
+            elif pause == "domain":
+                detail = "Paused after email type — continue in Dolphin"
+            elif pause == "confirm":
+                detail = "Paused after confirm password — continue in Dolphin"
+            else:
+                detail = "Paused after entering the password — continue in Dolphin"
             with state_lock:
                 row["status"] = "running"
                 row["detail"] = detail
@@ -2533,7 +2538,7 @@ def main() -> None:
     reset_cron()
     if port_in_use(HOST, PORT):
         raise SystemExit(
-            f"Mailbox is already open on port {PORT}. Close the other Mailbox window, then run start-ui.bat again."
+            f"Mailbox is already open on port {PORT}. Close the other Mailbox window, or set STUDIO_PORT in .env to a free port, then run start-ui.bat again."
         )
     try:
         server = StudioServer((HOST, PORT), Handler)
@@ -2541,7 +2546,7 @@ def main() -> None:
         busy = getattr(exc, "winerror", None) in {10013, 10048} or exc.errno in {13, 48, 98}
         if busy:
             raise SystemExit(
-                f"Mailbox is already open on port {PORT}. Close the other Mailbox window, then run start-ui.bat again."
+                f"Port {PORT} is busy. Close the other Mailbox window, or set STUDIO_PORT in .env to a free port, then run start-ui.bat again."
             ) from exc
         raise
     threading.Thread(target=server.serve_forever, name="studio-http", daemon=True).start()
